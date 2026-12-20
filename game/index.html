@@ -1,0 +1,955 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Lumen Drift — Sky Lantern Courier</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#14102b;overflow:hidden;
+    font-family:"Segoe UI",system-ui,-apple-system,Helvetica,Arial,sans-serif;
+    -webkit-user-select:none;user-select:none;touch-action:none}
+  #wrap{position:fixed;inset:0}
+  canvas{display:block;width:100%;height:100%}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv"></canvas></div>
+<script>
+"use strict";
+/* ============================================================
+   LUMEN DRIFT — Sky Lantern Courier
+   A hot-air balloon delivery game. Ride the wind over a dusk
+   valley, drop glowing parcels onto marked rooftops, gather
+   sky lanterns for fuel, and stay clear of storm cells and
+   the dawn patrol of geese. One file, no assets, no network.
+   ============================================================ */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize); resize();
+
+/* ---------- deterministic helpers ---------- */
+function mulberry(seed){
+  let a = seed >>> 0;
+  return function(){
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const TAU = Math.PI * 2;
+
+/* ---------- audio: fully synthesised ---------- */
+const AudioSys = {
+  ac: null, master: null, burnerGain: null, windGain: null, muted: false,
+  init(){
+    if (this.ac) { if (this.ac.state === 'suspended') this.ac.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    this.ac = new AC();
+    this.master = this.ac.createGain(); this.master.gain.value = 0.55;
+    this.master.connect(this.ac.destination);
+    // looping noise -> burner roar + wind hiss, gains driven by gameplay
+    const len = this.ac.sampleRate * 2;
+    const buf = this.ac.createBuffer(1, len, this.ac.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    const mk = (type, freq, q) => {
+      const src = this.ac.createBufferSource(); src.buffer = buf; src.loop = true;
+      const f = this.ac.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = q;
+      const g = this.ac.createGain(); g.gain.value = 0;
+      src.connect(f); f.connect(g); g.connect(this.master); src.start();
+      return g;
+    };
+    this.burnerGain = mk('lowpass', 480, 0.6);
+    this.windGain = mk('bandpass', 900, 0.8);
+  },
+  setLevels(burner, wind){
+    if (!this.ac) return;
+    const t = this.ac.currentTime;
+    this.burnerGain.gain.setTargetAtTime(this.muted ? 0 : burner * 0.20, t, 0.08);
+    this.windGain.gain.setTargetAtTime(this.muted ? 0 : wind * 0.05, t, 0.15);
+  },
+  tone(freq, dur, type, vol, slideTo, delay){
+    if (!this.ac || this.muted) return;
+    const t0 = this.ac.currentTime + (delay || 0);
+    const o = this.ac.createOscillator(), g = this.ac.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t0);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(vol || 0.15, t0 + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(this.master); o.start(t0); o.stop(t0 + dur + 0.05);
+  },
+  chime(combo){ const base = 660 * Math.pow(1.059, Math.min(combo, 12));
+    this.tone(base, 0.5, 'sine', 0.16); this.tone(base * 2, 0.35, 'sine', 0.06); },
+  deliver(perfect){ [523, 659, 784, perfect ? 1047 : 880].forEach((f, i) =>
+    this.tone(f, 0.45, 'triangle', 0.14, null, i * 0.07)); },
+  thud(){ this.tone(90, 0.25, 'sine', 0.25, 45); },
+  tear(){ this.tone(320, 0.3, 'sawtooth', 0.07, 140); },
+  thunder(){
+    if (!this.ac || this.muted) return;
+    const len = this.ac.sampleRate * 1.2;
+    const buf = this.ac.createBuffer(1, len, this.ac.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.6);
+    const src = this.ac.createBufferSource(); src.buffer = buf;
+    const f = this.ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 220;
+    const g = this.ac.createGain(); g.gain.value = 0.5;
+    src.connect(f); f.connect(g); g.connect(this.master); src.start();
+  },
+  honk(){ this.tone(466, 0.16, 'square', 0.045, 415); this.tone(466, 0.14, 'square', 0.04, 392, 0.18); },
+  over(){ [392, 330, 262, 196].forEach((f, i) => this.tone(f, 0.6, 'triangle', 0.13, null, i * 0.22)); }
+};
+
+/* ---------- world generation (seeded, endless) ---------- */
+const SEG = 260;               // world units per village segment
+const groundY = () => H * 0.86;
+function segmentAt(i){
+  const rnd = mulberry(1337 + i * 7919);
+  const houses = [];
+  const n = 2 + Math.floor(rnd() * 2);
+  for (let k = 0; k < n; k++){
+    const w = 54 + rnd() * 46, h = 46 + rnd() * 92;
+    houses.push({ x: i * SEG + 14 + k * (SEG / n) + rnd() * 22, w, h,
+      hue: 18 + rnd() * 26, lit: rnd(), chimney: rnd() < 0.55,
+      target: false, done: false });
+  }
+  const trees = [];
+  for (let k = 0; k < 3; k++) trees.push({ x: i * SEG + rnd() * SEG, s: 0.7 + rnd() * 0.9 });
+  return { houses, trees, hill: rnd() * TAU };
+}
+
+/* ---------- game state ---------- */
+const G = {
+  mode: 'menu',          // menu | play | pause | over
+  t: 0, camX: 0, score: 0, best: 0, combo: 0, delivered: 0, missed: 0,
+  level: 1, wind: 26, gust: 0, shake: 0, flash: 0, msg: '', msgT: 0,
+  segments: new Map(), lanterns: [], storms: [], geese: [], parcels: [],
+  particles: [], floaters: [], stars: [], nextLantern: 500, nextStorm: 2600,
+  nextGoose: 1800, targetHouse: null, spawnT: 0
+};
+try { G.best = parseInt(localStorage.getItem('lumen-drift-best') || '0', 10) || 0; } catch (e) {}
+
+const balloon = {
+  x: 220, y: 0, vx: 0, vy: 0, heat: 0.55, fuel: 100, hull: 100,
+  tilt: 0, burner: 0, invuln: 0, cargo: 3, cargoT: 0, dead: false
+};
+function resetBalloon(){
+  balloon.x = 220; balloon.y = H * 0.38; balloon.vx = 30; balloon.vy = 0;
+  balloon.heat = 0.55; balloon.fuel = 100; balloon.hull = 100;
+  balloon.tilt = 0; balloon.burner = 0; balloon.invuln = 0;
+  balloon.cargo = 3; balloon.cargoT = 0; balloon.dead = false;
+}
+function resetWorld(){
+  G.camX = 0; G.score = 0; G.combo = 0; G.delivered = 0; G.missed = 0;
+  G.level = 1; G.wind = 26; G.gust = 0; G.shake = 0; G.flash = 0;
+  G.segments.clear(); G.lanterns = []; G.storms = []; G.geese = [];
+  G.parcels = []; G.particles = []; G.floaters = [];
+  G.nextLantern = 620; G.nextStorm = 3000; G.nextGoose = 2100;
+  G.targetHouse = null; G.msg = ''; G.msgT = 0;
+  resetBalloon();
+  pickTarget();
+}
+function seg(i){
+  if (!G.segments.has(i)) G.segments.set(i, segmentAt(i));
+  return G.segments.get(i);
+}
+function housesNear(x0, x1){
+  const out = [];
+  for (let i = Math.floor(x0 / SEG) - 1; i <= Math.floor(x1 / SEG) + 1; i++)
+    for (const h of seg(i).houses) out.push(h);
+  return out;
+}
+function pickTarget(){
+  // next marked rooftop ahead of the balloon
+  const ahead = housesNear(balloon.x + 420, balloon.x + 2600)
+    .filter(h => !h.done && h.x > balloon.x + 420)
+    .sort((a, b) => a.x - b.x);
+  if (G.targetHouse) G.targetHouse.target = false;
+  G.targetHouse = ahead.length ? ahead[Math.min(2, ahead.length - 1)] : null;
+  if (G.targetHouse) G.targetHouse.target = true;
+}
+function say(text){ G.msg = text; G.msgT = 2.6; }
+function floater(x, y, text, color){
+  G.floaters.push({ x, y, text, color: color || '#ffe9a8', t: 0 });
+}
+function burst(x, y, n, color, speed, life, grav){
+  for (let i = 0; i < n; i++){
+    const a = Math.random() * TAU, s = (0.3 + Math.random() * 0.7) * (speed || 90);
+    G.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 24,
+      t: 0, life: (life || 0.8) * (0.5 + Math.random() * 0.8),
+      color, r: 1.6 + Math.random() * 2.6, grav: grav == null ? 60 : grav });
+  }
+}
+
+/* ---------- input ---------- */
+const keys = {};
+let pointer = { down: false, x: 0, y: 0, id: null };
+window.addEventListener('keydown', e => {
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+  keys[e.key.toLowerCase()] = true;
+  AudioSys.init();
+  if (e.key === ' ' || e.key === 'Enter'){
+    if (G.mode === 'menu' || G.mode === 'over') startGame();
+    else if (G.mode === 'play' && e.key === ' ') dropParcel();
+  }
+  if ((e.key === 'p' || e.key === 'P' || e.key === 'Escape')){
+    if (G.mode === 'play') G.mode = 'pause';
+    else if (G.mode === 'pause') G.mode = 'play';
+  }
+  if (e.key === 'm' || e.key === 'M') AudioSys.muted = !AudioSys.muted;
+  if ((e.key === 'r' || e.key === 'R') && G.mode !== 'menu') startGame();
+});
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+cv.addEventListener('pointerdown', e => {
+  AudioSys.init();
+  pointer = { down: true, x: e.clientX, y: e.clientY, id: e.pointerId };
+  if (G.mode === 'menu' || G.mode === 'over') startGame();
+  else if (G.mode === 'pause') G.mode = 'play';
+});
+cv.addEventListener('pointermove', e => {
+  if (pointer.down && e.pointerId === pointer.id){ pointer.x = e.clientX; pointer.y = e.clientY; }
+});
+const endPointer = e => { if (e.pointerId === pointer.id) pointer.down = false; };
+cv.addEventListener('pointerup', endPointer);
+cv.addEventListener('pointercancel', endPointer);
+cv.addEventListener('dblclick', () => { if (G.mode === 'play') dropParcel(); });
+
+function startGame(){
+  resetWorld();
+  G.mode = 'play';
+  say('Deliver the glowing parcel to the marked rooftop!');
+}
+function dropParcel(){
+  if (balloon.cargo <= 0 || balloon.dead) return;
+  balloon.cargo--;
+  G.parcels.push({ x: balloon.x, y: balloon.y + 58, vx: balloon.vx, vy: balloon.vy + 30,
+    rot: 0, vr: (Math.random() - 0.5) * 2, landed: false, t: 0 });
+  AudioSys.tone(880, 0.18, 'sine', 0.07, 520);
+}
+
+/* ---------- simulation ---------- */
+function update(dt){
+  G.t += dt;
+  const gy = groundY();
+  // ambient stars fixed to screen
+  if (!G.stars.length){
+    const rnd = mulberry(42);
+    for (let i = 0; i < 150; i++) G.stars.push({ x: rnd(), y: rnd() * 0.62, r: rnd() * 1.5 + 0.4, tw: rnd() * TAU });
+  }
+  if (G.msgT > 0) G.msgT -= dt;
+  G.shake = Math.max(0, G.shake - dt * 26);
+  G.flash = Math.max(0, G.flash - dt * 2.4);
+
+  // particles & floaters always drift (menu looks alive)
+  for (const p of G.particles){ p.t += dt; p.vy += p.grav * dt; p.x += p.vx * dt; p.y += p.vy * dt; }
+  G.particles = G.particles.filter(p => p.t < p.life);
+  for (const f of G.floaters){ f.t += dt; f.y -= 34 * dt; }
+  G.floaters = G.floaters.filter(f => f.t < 1.5);
+
+  if (G.mode === 'menu'){
+    // gentle autopilot drift behind the title
+    balloon.y = H * 0.40 + Math.sin(G.t * 0.55) * 26;
+    balloon.x = W * 0.14 + Math.sin(G.t * 0.22) * 34;
+    balloon.tilt = Math.sin(G.t * 0.4) * 0.05;
+    balloon.burner = (Math.sin(G.t * 0.9) > 0.55) ? 1 : 0;
+    G.camX += dt * 14;
+    if (Math.random() < dt * 2.2)
+      G.particles.push({ x: G.camX + Math.random() * W, y: gy - 6, vx: -6 - Math.random() * 10,
+        vy: -14 - Math.random() * 22, t: 0, life: 4 + Math.random() * 3,
+        color: 'rgba(255,196,110,0.85)', r: 1.8 + Math.random() * 2.2, grav: -4 });
+    AudioSys.setLevels(0, 0);
+    return;
+  }
+  if (G.mode !== 'play'){ AudioSys.setLevels(0, 0); return; }
+
+  /* --- difficulty ramp --- */
+  G.level = 1 + Math.floor(G.delivered / 3);
+  const targetWind = 26 + G.level * 7;
+  G.wind = lerp(G.wind, targetWind, dt * 0.05);
+  G.gust = Math.sin(G.t * 0.35) * (6 + G.level * 2.2) + Math.sin(G.t * 1.13) * 4;
+  const windNow = G.wind + G.gust;
+
+  /* --- balloon physics: heat is lift, venting is descent --- */
+  const wantBurn = keys['w'] || keys['arrowup'] || (pointer.down && pointer.y < H * 0.62);
+  const wantVent = keys['s'] || keys['arrowdown'] || (pointer.down && pointer.y >= H * 0.62);
+  const steerL = keys['a'] || keys['arrowleft'];
+  const steerR = keys['d'] || keys['arrowright'];
+  balloon.burner = lerp(balloon.burner, (wantBurn && balloon.fuel > 0 && !balloon.dead) ? 1 : 0, dt * 9);
+  if (balloon.burner > 0.25){
+    balloon.heat = clamp(balloon.heat + dt * 0.34 * balloon.burner, 0, 1);
+    balloon.fuel = Math.max(0, balloon.fuel - dt * 2.1 * balloon.burner);
+    if (Math.random() < dt * 26)
+      G.particles.push({ x: balloon.x + (Math.random() - 0.5) * 10, y: balloon.y + 34,
+        vx: (Math.random() - 0.5) * 24, vy: 60 + Math.random() * 60, t: 0,
+        life: 0.35 + Math.random() * 0.3, color: 'rgba(255,170,70,0.9)', r: 2.4, grav: -160 });
+  }
+  if (wantVent && !balloon.dead) balloon.heat = clamp(balloon.heat - dt * 0.5, 0, 1);
+  balloon.heat = clamp(balloon.heat - dt * 0.016, 0, 1);      // envelope slowly cools
+  const lift = (balloon.heat - 0.5) * 300;                     // neutral hover at 0.5
+  balloon.vy += (lift * -1 - balloon.vy * 0.55) * dt * 1.6;
+  balloon.vy = clamp(balloon.vy, -190, 230);
+  // horizontal: wind carries you; steering trims against it
+  let trim = 0;
+  if (steerL) trim -= 95;
+  if (steerR) trim += 95;
+  if (pointer.down) trim += clamp((pointer.x - W * 0.42) * 0.35, -110, 130);
+  const targetVx = windNow + trim + 34;
+  balloon.vx = lerp(balloon.vx, targetVx, dt * 0.85);
+  balloon.x += balloon.vx * dt;
+  balloon.y += balloon.vy * dt;
+  balloon.tilt = lerp(balloon.tilt, clamp(balloon.vx * 0.0009 + (steerR ? 0.06 : steerL ? -0.06 : 0), -0.16, 0.16), dt * 3);
+  balloon.invuln = Math.max(0, balloon.invuln - dt);
+  if (balloon.y < 64){ balloon.y = 64; balloon.vy = Math.max(balloon.vy, 0); }
+
+  // cargo restock over time
+  balloon.cargoT += dt;
+  if (balloon.cargo < 3 && balloon.cargoT > 2.4){ balloon.cargo++; balloon.cargoT = 0; }
+
+  /* --- ground & rooftops --- */
+  const basketY = balloon.y + 62;
+  let floor = gy;
+  for (const h of housesNear(balloon.x - 40, balloon.x + 40))
+    if (balloon.x > h.x - 8 && balloon.x < h.x + h.w + 8)
+      floor = Math.min(floor, gy - h.h - 16);
+  if (basketY >= floor){
+    balloon.y = floor - 62;
+    if (balloon.vy > 128 && balloon.invuln <= 0){
+      damage(16, 'Hard landing! The basket groans…');
+      burst(balloon.x, floor, 16, '#cbb7ff', 110, 0.7, 150);
+    } else if (balloon.vy > 40){
+      AudioSys.thud(); G.shake = Math.max(G.shake, 3);
+    }
+    balloon.vy = Math.min(balloon.vy, 0);
+    balloon.fuel = Math.min(100, balloon.fuel + dt * 3);   // villagers top you up on the ground
+  }
+
+  /* --- camera follows, never backwards --- */
+  const wantCam = balloon.x - W * 0.40;
+  G.camX = Math.max(G.camX, lerp(G.camX, wantCam, dt * 2.6));
+  if (balloon.x < G.camX + 30){ balloon.x = G.camX + 30; balloon.vx = Math.max(balloon.vx, 20); }
+
+  /* --- spawns --- */
+  while (G.nextLantern < G.camX + W + 700){
+    const rnd = mulberry(Math.floor(G.nextLantern));
+    G.lanterns.push({ x: G.nextLantern, y: H * (0.16 + rnd() * 0.5), ph: rnd() * TAU, got: false });
+    G.nextLantern += 330 + rnd() * 330 - Math.min(90, G.level * 8);
+  }
+  while (G.nextStorm < G.camX + W + 900){
+    const rnd = mulberry(Math.floor(G.nextStorm) + 7);
+    G.storms.push({ x: G.nextStorm, y: H * (0.14 + rnd() * 0.34), r: 66 + rnd() * 40,
+      vx: -(8 + G.level * 2.4), zapT: 1 + rnd() * 3, ph: rnd() * TAU });
+    G.nextStorm += Math.max(1250, 2600 - G.level * 190) + rnd() * 700;
+  }
+  while (G.nextGoose < G.camX + W + 700){
+    const rnd = mulberry(Math.floor(G.nextGoose) + 13);
+    const n = 3 + Math.floor(rnd() * 3), baseY = H * (0.2 + rnd() * 0.42);
+    for (let i = 0; i < n; i++)
+      G.geese.push({ x: G.nextGoose + i * 44, y: baseY + Math.abs(i - (n - 1) / 2) * 20,
+        vx: -(56 + G.level * 6 + rnd() * 18), ph: rnd() * TAU, honked: false });
+    G.nextGoose += Math.max(1500, 3000 - G.level * 200) + rnd() * 800;
+  }
+  // prune behind camera
+  const cut = G.camX - 500;
+  G.lanterns = G.lanterns.filter(o => o.x > cut && !o.got);
+  G.storms = G.storms.filter(o => o.x > cut - 300);
+  G.geese = G.geese.filter(o => o.x > cut);
+  for (const k of G.segments.keys()) if ((k + 1) * SEG < cut) G.segments.delete(k);
+
+  /* --- lanterns: fuel + score + combo --- */
+  for (const l of G.lanterns){
+    l.y += Math.sin(G.t * 1.4 + l.ph) * 9 * dt;
+    const dx = l.x - balloon.x, dy = l.y - balloon.y;
+    if (dx * dx + dy * dy < 52 * 52){
+      l.got = true; G.combo++;
+      const pts = 40 + G.combo * 10;
+      G.score += pts;
+      balloon.fuel = Math.min(100, balloon.fuel + 13);
+      floater(l.x, l.y - 22, '+' + pts + '  lantern', '#ffd97a');
+      burst(l.x, l.y, 14, '#ffcf7d', 80, 0.8, -30);
+      AudioSys.chime(G.combo);
+    }
+  }
+
+  /* --- storms: turbulence + lightning --- */
+  for (const s of G.storms){
+    s.x += s.vx * dt;
+    const dx = balloon.x - s.x, dy = balloon.y - s.y;
+    const d = Math.hypot(dx, dy);
+    if (d < s.r + 120){
+      const f = 1 - d / (s.r + 120);
+      balloon.vx += Math.sin(G.t * 7 + s.ph) * 190 * f * dt;
+      balloon.vy += Math.cos(G.t * 6.1 + s.ph) * 230 * f * dt;
+      balloon.heat = clamp(balloon.heat - dt * 0.05 * f, 0, 1);
+    }
+    s.zapT -= dt;
+    if (s.zapT <= 0){
+      s.zapT = 1.6 + Math.random() * 3.2;
+      s.bolt = 0.16; s.boltSeed = Math.random() * 1000;
+      if (Math.abs(s.x - balloon.x) < W * 0.7){ G.flash = 0.5; AudioSys.thunder(); }
+      if (d < s.r + 26 && balloon.invuln <= 0) damage(14, 'Lightning singed the envelope!');
+    }
+    if (s.bolt > 0) s.bolt -= dt;
+  }
+
+  /* --- geese --- */
+  for (const g of G.geese){
+    g.x += g.vx * dt;
+    g.y += Math.sin(G.t * 3 + g.ph) * 16 * dt;
+    if (!g.honked && Math.abs(g.x - balloon.x) < 260){ g.honked = true; AudioSys.honk(); }
+    const dx = g.x - balloon.x, dy = g.y - balloon.y;
+    if (dx * dx + dy * dy < 46 * 46 && balloon.invuln <= 0){
+      damage(10, 'A goose bounced off the envelope!');
+      balloon.vy += 60; burst(g.x, g.y, 10, '#e8ecff', 90, 0.9, 40);
+      g.y -= 90; g.vx -= 40;
+    }
+  }
+
+  /* --- parcels --- */
+  for (const p of G.parcels){
+    if (p.landed) continue;
+    p.t += dt;
+    p.vy += 340 * dt; p.vy = Math.min(p.vy, 300);
+    p.vx = lerp(p.vx, windNow * 0.55, dt * 0.7);
+    p.x += p.vx * dt; p.y += p.vy * dt; p.rot += p.vr * dt;
+    // rooftop hit?
+    let hit = null;
+    for (const h of housesNear(p.x - 30, p.x + 30)){
+      const roofY = gy - h.h - 14;
+      if (p.x > h.x && p.x < h.x + h.w && p.y >= roofY && p.y < roofY + 30){ hit = h; break; }
+    }
+    if (hit || p.y >= gy - 6){
+      p.landed = true; p.y = hit ? gy - hit.h - 18 : gy - 8;
+      if (hit && hit === G.targetHouse){
+        const centre = hit.x + hit.w / 2;
+        const perfect = Math.abs(p.x - centre) < hit.w * 0.18;
+        const pts = perfect ? 500 : 300;
+        G.score += pts; G.delivered++; G.combo += 2;
+        balloon.fuel = Math.min(100, balloon.fuel + 18);
+        hit.done = true; hit.target = false;
+        floater(p.x, p.y - 34, (perfect ? 'PERFECT +' : 'DELIVERED +') + pts, perfect ? '#9dffb0' : '#ffe9a8');
+        burst(p.x, p.y - 8, perfect ? 34 : 20, perfect ? '#9dffb0' : '#ffd97a', 130, 1.1, 40);
+        AudioSys.deliver(perfect);
+        say(perfect ? 'Bullseye on the rooftop! Next address lit.' : 'Parcel delivered! Next address lit.');
+        pickTarget();
+      } else if (hit){
+        G.score += 60; floater(p.x, p.y - 26, '+60 wrong roof', '#ffb3a0');
+        AudioSys.thud(); say('That was not the marked rooftop…');
+      } else {
+        G.missed++; G.combo = 0;
+        floater(p.x, p.y - 26, 'lost in the lane', '#aab4e8');
+        burst(p.x, p.y, 8, '#8d97c9', 60, 0.6, 120);
+        AudioSys.thud();
+      }
+    }
+  }
+  G.parcels = G.parcels.filter(p => !(p.landed && p.t > 6) && p.x > cut);
+
+  /* --- target passed by? --- */
+  if (G.targetHouse && balloon.x > G.targetHouse.x + G.targetHouse.w + 240){
+    G.targetHouse.target = false; G.targetHouse.done = true;
+    G.missed++; G.combo = 0;
+    say('You drifted past the address — new one marked.');
+    pickTarget();
+  }
+
+  /* --- survival --- */
+  G.score += dt * 2;   // distance trickle
+  if (balloon.fuel <= 0 && balloon.heat <= 0.02 && basketY >= floor - 2 && !balloon.dead)
+    gameOver('Out of fuel, settled in the lane for the night.');
+  if (balloon.hull <= 0 && !balloon.dead){
+    balloon.dead = true;
+    burst(balloon.x, balloon.y, 46, '#ffb3a0', 170, 1.4, 90);
+    gameOver('The envelope gave out over the valley.');
+  }
+  AudioSys.setLevels(balloon.burner, clamp(Math.abs(balloon.vx) / 220, 0, 1));
+}
+function damage(amount, why){
+  balloon.hull = Math.max(0, balloon.hull - amount);
+  balloon.invuln = 1.1; G.combo = 0; G.shake = Math.max(G.shake, 7);
+  say(why); AudioSys.tear();
+}
+function gameOver(why){
+  G.mode = 'over'; G.overWhy = why;
+  G.score = Math.floor(G.score);
+  if (G.score > G.best){
+    G.best = G.score;
+    try { localStorage.setItem('lumen-drift-best', String(G.best)); } catch (e) {}
+  }
+  AudioSys.over(); AudioSys.setLevels(0, 0);
+}
+
+/* ---------- drawing ---------- */
+function skyGradient(){
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#171233'); g.addColorStop(0.38, '#37255e');
+  g.addColorStop(0.62, '#7a3f6d'); g.addColorStop(0.82, '#d97757');
+  g.addColorStop(1, '#f2a65a');
+  return g;
+}
+function hillLayer(par, base, amp, color, seed){
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.moveTo(-4, H);
+  for (let x = -4; x <= W + 24; x += 24){
+    const wx = (x + G.camX * par) * 0.004 + seed;
+    const y = base - (Math.sin(wx) * 0.6 + Math.sin(wx * 2.7 + 1.3) * 0.4) * amp;
+    ctx.lineTo(x, y);
+  }
+  ctx.lineTo(W + 4, H); ctx.closePath(); ctx.fill();
+}
+function drawHouse(h, gy){
+  const x = h.x - G.camX, roofY = gy - h.h;
+  if (x < -160 || x > W + 160) return;
+  // walls
+  ctx.fillStyle = `hsl(${h.hue + 240}, 26%, ${16 + h.lit * 6}%)`;
+  ctx.fillRect(x, roofY, h.w, h.h);
+  ctx.fillStyle = 'rgba(255,190,120,0.10)';
+  ctx.fillRect(x, roofY, 5, h.h);
+  // roof
+  ctx.fillStyle = h.target ? '#5b2a4a' : '#2c2145';
+  ctx.beginPath();
+  ctx.moveTo(x - 7, roofY + 2); ctx.lineTo(x + h.w / 2, roofY - 20); ctx.lineTo(x + h.w + 7, roofY + 2);
+  ctx.closePath(); ctx.fill();
+  if (h.chimney){
+    ctx.fillStyle = '#241a3d';
+    ctx.fillRect(x + h.w * 0.72, roofY - 26, 9, 20);
+    ctx.fillStyle = 'rgba(230,225,255,0.20)';
+    for (let i = 0; i < 3; i++){
+      const ph = (G.t * 0.35 + i / 3 + h.lit) % 1;
+      ctx.beginPath();
+      ctx.arc(x + h.w * 0.72 + 5 + ph * 14, roofY - 30 - ph * 34, 3 + ph * 6, 0, TAU);
+      ctx.fill();
+    }
+  }
+  // windows
+  const cols = Math.max(1, Math.floor(h.w / 24)), rows = Math.max(1, Math.floor(h.h / 30));
+  const rnd = mulberry(Math.floor(h.x));
+  for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++){
+    const on = rnd() < 0.62;
+    ctx.fillStyle = on ? 'rgba(255,205,120,0.92)' : 'rgba(90,90,140,0.35)';
+    ctx.fillRect(x + 8 + c * 24, roofY + 12 + r * 30, 10, 13);
+  }
+  // door
+  ctx.fillStyle = '#1d1533';
+  ctx.fillRect(x + h.w / 2 - 6, gy - 22, 12, 22);
+  if (h.target){
+    // beacon + pulsing ring on the roof
+    const cx = x + h.w / 2, pulse = 0.5 + 0.5 * Math.sin(G.t * 4);
+    const beam = ctx.createLinearGradient(0, roofY - 190, 0, roofY);
+    beam.addColorStop(0, 'rgba(255,220,130,0)');
+    beam.addColorStop(1, `rgba(255,220,130,${0.16 + pulse * 0.12})`);
+    ctx.fillStyle = beam;
+    ctx.beginPath();
+    ctx.moveTo(cx - 7, roofY - 190); ctx.lineTo(cx + 7, roofY - 190);
+    ctx.lineTo(cx + h.w * 0.42, roofY - 14); ctx.lineTo(cx - h.w * 0.42, roofY - 14);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = `rgba(255,224,140,${0.65 + pulse * 0.35})`;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath(); ctx.ellipse(cx, roofY - 15, h.w * 0.36, 7, 0, 0, TAU); ctx.stroke();
+    // bouncing marker
+    const my = roofY - 52 - Math.abs(Math.sin(G.t * 3.2)) * 12;
+    ctx.fillStyle = '#ffe08c';
+    ctx.beginPath();
+    ctx.moveTo(cx, my + 14); ctx.lineTo(cx - 9, my); ctx.lineTo(cx + 9, my);
+    ctx.closePath(); ctx.fill();
+  }
+  if (h.done && !h.target){
+    ctx.fillStyle = 'rgba(157,255,176,0.85)';
+    ctx.font = 'bold 15px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText('✓', x + h.w / 2, roofY - 26);
+  }
+}
+function drawBalloon(sx, sy){
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate(balloon.tilt);
+  const blink = balloon.invuln > 0 && Math.floor(G.t * 14) % 2 === 0;
+  ctx.globalAlpha = blink ? 0.45 : 1;
+  // envelope: striped gores
+  const R = 46;
+  const stripes = ['#e4572e', '#f2a65a', '#f7d08a', '#c94f6d', '#7a3f6d', '#f2a65a', '#e4572e'];
+  for (let i = 0; i < stripes.length; i++){
+    const a0 = Math.PI * (i / stripes.length), a1 = Math.PI * ((i + 1) / stripes.length);
+    ctx.fillStyle = stripes[i];
+    ctx.beginPath();
+    ctx.moveTo(0, -R - 6);
+    ctx.bezierCurveTo(Math.cos(a0) * R * 1.15, -R * 0.55, Math.cos(a0) * R * 0.72, R * 0.62, Math.cos(a0) * 13, R * 0.92);
+    ctx.lineTo(Math.cos(a1) * 13, R * 0.92);
+    ctx.bezierCurveTo(Math.cos(a1) * R * 0.72, R * 0.62, Math.cos(a1) * R * 1.15, -R * 0.55, 0, -R - 6);
+    ctx.closePath(); ctx.fill();
+  }
+  // warm glow from burner heat
+  const glow = ctx.createRadialGradient(0, 6, 4, 0, 6, R + 26);
+  glow.addColorStop(0, `rgba(255,190,100,${0.10 + balloon.heat * 0.16})`);
+  glow.addColorStop(1, 'rgba(255,190,100,0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(0, 2, R + 26, 0, TAU); ctx.fill();
+  // highlight
+  ctx.fillStyle = 'rgba(255,255,255,0.20)';
+  ctx.beginPath(); ctx.ellipse(-17, -26, 11, 19, -0.5, 0, TAU); ctx.fill();
+  // rigging
+  ctx.strokeStyle = 'rgba(40,26,50,0.85)'; ctx.lineWidth = 1.6;
+  for (const sxr of [-13, -5, 5, 13]){
+    ctx.beginPath(); ctx.moveTo(sxr, R * 0.9); ctx.lineTo(sxr * 0.95, 62); ctx.stroke();
+  }
+  // burner flame
+  if (balloon.burner > 0.05){
+    const fl = balloon.burner * (15 + Math.sin(G.t * 41) * 4);
+    const fg = ctx.createLinearGradient(0, 60, 0, 60 - fl - 12);
+    fg.addColorStop(0, 'rgba(255,120,40,0.95)');
+    fg.addColorStop(0.6, 'rgba(255,190,80,0.9)');
+    fg.addColorStop(1, 'rgba(255,240,180,0)');
+    ctx.fillStyle = fg;
+    ctx.beginPath();
+    ctx.moveTo(-6, 60); ctx.quadraticCurveTo(0, 60 - fl - 16, 6, 60);
+    ctx.closePath(); ctx.fill();
+  }
+  // basket
+  ctx.fillStyle = '#8a5a33';
+  ctx.beginPath();
+  ctx.moveTo(-16, 62); ctx.lineTo(16, 62); ctx.lineTo(12, 84); ctx.lineTo(-12, 84);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(60,36,18,0.7)'; ctx.lineWidth = 1.4;
+  for (let i = 0; i < 3; i++){
+    ctx.beginPath(); ctx.moveTo(-15 + i, 68 + i * 6); ctx.lineTo(15 - i, 68 + i * 6); ctx.stroke();
+  }
+  // parcels stacked in the basket
+  for (let i = 0; i < balloon.cargo; i++){
+    ctx.fillStyle = '#ffe9a8';
+    ctx.fillRect(-13 + i * 10, 54, 8, 8);
+    ctx.fillStyle = '#c94f6d';
+    ctx.fillRect(-13 + i * 10 + 3, 54, 2, 8);
+  }
+  // pilot silhouette
+  ctx.fillStyle = '#2c1e3e';
+  ctx.beginPath(); ctx.arc(6, 52, 5.5, 0, TAU); ctx.fill();
+  ctx.fillRect(1.5, 56, 9, 8);
+  ctx.restore();
+}
+function drawLantern(l){
+  const x = l.x - G.camX, y = l.y;
+  if (x < -60 || x > W + 60) return;
+  const flick = 0.85 + 0.15 * Math.sin(G.t * 6 + l.ph);
+  const g = ctx.createRadialGradient(x, y, 2, x, y, 34);
+  g.addColorStop(0, `rgba(255,214,130,${0.55 * flick})`);
+  g.addColorStop(1, 'rgba(255,180,90,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, 34, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#ffdf9e';
+  ctx.beginPath(); ctx.ellipse(x, y, 9, 12, 0, 0, TAU); ctx.fill();
+  ctx.strokeStyle = 'rgba(180,110,50,0.8)'; ctx.lineWidth = 1.2;
+  for (const k of [-0.55, 0, 0.55]){
+    ctx.beginPath(); ctx.ellipse(x, y, Math.abs(k) * 12 + 2, 12, 0, 0, TAU); ctx.stroke();
+  }
+  ctx.fillStyle = '#a86a34'; ctx.fillRect(x - 4, y + 11, 8, 3);
+}
+function drawStorm(s){
+  const x = s.x - G.camX, y = s.y;
+  if (x < -260 || x > W + 260) return;
+  const rnd = mulberry(99);
+  ctx.fillStyle = 'rgba(38,34,66,0.94)';
+  for (let i = 0; i < 9; i++){
+    const ox = (rnd() - 0.5) * s.r * 1.9, oy = (rnd() - 0.5) * s.r * 0.55;
+    ctx.beginPath(); ctx.arc(x + ox, y + oy, s.r * (0.34 + rnd() * 0.3), 0, TAU); ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(120,116,180,0.18)';
+  ctx.beginPath(); ctx.ellipse(x - s.r * 0.25, y - s.r * 0.38, s.r * 0.55, s.r * 0.16, 0, 0, TAU); ctx.fill();
+  // rain streaks
+  ctx.strokeStyle = 'rgba(170,190,255,0.35)'; ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  for (let i = 0; i < 22; i++){
+    const rx = x + ((i * 37 + G.t * 130) % (s.r * 2)) - s.r;
+    const ry = y + s.r * 0.3 + ((i * 53 + G.t * 420) % 120);
+    ctx.moveTo(rx, ry); ctx.lineTo(rx - 4, ry + 13);
+  }
+  ctx.stroke();
+  if (s.bolt > 0){
+    const brnd = mulberry(Math.floor(s.boltSeed || 1));
+    ctx.strokeStyle = 'rgba(255,246,190,0.95)'; ctx.lineWidth = 2.6;
+    ctx.shadowColor = '#ffe98c'; ctx.shadowBlur = 16;
+    ctx.beginPath();
+    let bx = x + (brnd() - 0.5) * s.r, by = y + s.r * 0.35;
+    ctx.moveTo(bx, by);
+    for (let i = 0; i < 6; i++){ bx += (brnd() - 0.5) * 34; by += 26 + brnd() * 18; ctx.lineTo(bx, by); }
+    ctx.stroke(); ctx.shadowBlur = 0;
+  }
+}
+function drawGoose(g){
+  const x = g.x - G.camX, y = g.y;
+  if (x < -70 || x > W + 70) return;
+  const flap = Math.sin(G.t * 9 + g.ph) * 9;
+  ctx.strokeStyle = '#e8ecff'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(x - 16, y - flap); ctx.quadraticCurveTo(x - 6, y + 3, x, y);
+  ctx.quadraticCurveTo(x + 7, y + 3, x + 17, y - flap);
+  ctx.stroke();
+  ctx.fillStyle = '#f4f6ff';
+  ctx.beginPath(); ctx.ellipse(x, y + 1, 9, 4.4, 0, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(x - 10, y - 2, 3.6, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#f2a65a';
+  ctx.beginPath(); ctx.moveTo(x - 13, y - 2); ctx.lineTo(x - 19, y - 0.5); ctx.lineTo(x - 13, y + 1); ctx.closePath(); ctx.fill();
+}
+function drawParcel(p){
+  const x = p.x - G.camX, y = p.y;
+  ctx.save(); ctx.translate(x, y); ctx.rotate(p.landed ? 0 : p.rot);
+  if (!p.landed){
+    // little parachute
+    ctx.fillStyle = 'rgba(247,208,138,0.95)';
+    ctx.beginPath(); ctx.arc(0, -13, 13, Math.PI, 0); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = 'rgba(60,40,60,0.7)'; ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(-13, -13); ctx.lineTo(-4, -3); ctx.moveTo(13, -13); ctx.lineTo(4, -3);
+    ctx.moveTo(0, -26); ctx.lineTo(0, -4); ctx.stroke();
+  }
+  ctx.fillStyle = '#ffe9a8'; ctx.fillRect(-7, -4, 14, 12);
+  ctx.fillStyle = '#c94f6d'; ctx.fillRect(-1.5, -4, 3, 12); ctx.fillRect(-7, 0.5, 14, 3);
+  ctx.restore();
+}
+function bar(x, y, w, frac, color, label){
+  ctx.fillStyle = 'rgba(16,10,36,0.55)';
+  ctx.beginPath(); ctx.roundRect(x - 4, y - 15, w + 8, 30, 8); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.16)';
+  ctx.beginPath(); ctx.roundRect(x, y, w, 8, 4); ctx.fill();
+  ctx.fillStyle = color;
+  if (frac > 0.01){ ctx.beginPath(); ctx.roundRect(x, y, w * clamp(frac, 0, 1), 8, 4); ctx.fill(); }
+  ctx.fillStyle = 'rgba(255,240,220,0.9)';
+  ctx.font = '600 10px system-ui'; ctx.textAlign = 'left';
+  ctx.fillText(label, x, y - 4);
+}
+function drawHUD(){
+  const gy = groundY();
+  // score block
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(16,10,36,0.55)';
+  ctx.beginPath(); ctx.roundRect(14, 12, 218, 74, 12); ctx.fill();
+  ctx.fillStyle = '#ffe9a8'; ctx.font = '800 30px system-ui';
+  ctx.fillText(String(Math.floor(G.score)), 28, 48);
+  ctx.fillStyle = 'rgba(255,240,220,0.85)'; ctx.font = '600 12px system-ui';
+  ctx.fillText('SCORE   BEST ' + G.best, 28, 68);
+  ctx.fillText(G.delivered + ' delivered · ' + G.missed + ' lost', 118, 68);
+  // level + combo
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(16,10,36,0.55)';
+  ctx.beginPath(); ctx.roundRect(W / 2 - 92, 12, 184, 44, 12); ctx.fill();
+  ctx.fillStyle = '#ffd97a'; ctx.font = '800 17px system-ui';
+  ctx.fillText('ROUTE ' + G.level + (G.combo > 1 ? '   COMBO ×' + G.combo : ''), W / 2, 40);
+  // wind readout
+  const windNow = G.wind + G.gust;
+  ctx.fillStyle = 'rgba(16,10,36,0.55)';
+  ctx.beginPath(); ctx.roundRect(W - 196, 12, 182, 74, 12); ctx.fill();
+  ctx.textAlign = 'right'; ctx.fillStyle = '#bfe3ff'; ctx.font = '800 22px system-ui';
+  ctx.fillText(Math.round(windNow) + ' kt →', W - 28, 44);
+  ctx.fillStyle = 'rgba(255,240,220,0.85)'; ctx.font = '600 12px system-ui';
+  ctx.fillText('WIND  ·  ALT ' + Math.max(0, Math.round((gy - balloon.y) / 3)) + ' m', W - 28, 68);
+  // gauges bottom-left
+  bar(24, H - 96, 168, balloon.fuel / 100, balloon.fuel < 22 ? '#ff7a5c' : '#f2a65a', 'BURNER FUEL');
+  bar(24, H - 58, 168, balloon.hull / 100, balloon.hull < 30 ? '#ff7a5c' : '#9dffb0', 'ENVELOPE');
+  bar(24, H - 20, 168, balloon.heat, '#ffd97a', 'HEAT — hover at half');
+  // cargo pips bottom-right
+  ctx.textAlign = 'right'; ctx.fillStyle = 'rgba(255,240,220,0.9)';
+  ctx.font = '700 14px system-ui';
+  ctx.fillText('PARCELS ' + '● '.repeat(balloon.cargo) + '○ '.repeat(3 - balloon.cargo), W - 24, H - 24);
+  ctx.font = '600 12px system-ui'; ctx.fillStyle = 'rgba(255,240,220,0.65)';
+  ctx.fillText('W burner · S vent · A/D trim · SPACE drop · P pause · M mute', W - 24, H - 46);
+  // off-screen target arrow
+  if (G.targetHouse){
+    const tx = G.targetHouse.x + G.targetHouse.w / 2 - G.camX;
+    if (tx > W - 40){
+      const ay = clamp(gy - G.targetHouse.h - 90, 110, H - 140);
+      ctx.fillStyle = '#ffe08c'; ctx.font = '800 20px system-ui'; ctx.textAlign = 'right';
+      ctx.fillText(Math.round((G.targetHouse.x - balloon.x) / 12) + ' m ➤', W - 22, ay);
+    }
+  }
+  if (G.msgT > 0){
+    ctx.textAlign = 'center';
+    ctx.globalAlpha = clamp(G.msgT, 0, 1);
+    ctx.fillStyle = 'rgba(16,10,36,0.6)';
+    const tw = ctx.measureText(G.msg).width;
+    ctx.font = '700 17px system-ui';
+    ctx.beginPath(); ctx.roundRect(W / 2 - ctx.measureText(G.msg).width / 2 - 18, 70, ctx.measureText(G.msg).width + 36, 34, 10); ctx.fill();
+    ctx.fillStyle = '#fff3d6';
+    ctx.fillText(G.msg, W / 2, 93);
+    ctx.globalAlpha = 1;
+  }
+}
+function panel(title, lines, foot){
+  ctx.fillStyle = 'rgba(14,9,34,0.62)';
+  ctx.fillRect(0, 0, W, H);
+  const pw = Math.min(620, W - 40), ph = 118 + lines.length * 27 + 64;
+  const px = (W - pw) / 2, py = (H - ph) / 2;
+  ctx.fillStyle = 'rgba(24,16,52,0.92)';
+  ctx.strokeStyle = 'rgba(255,210,130,0.5)'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.roundRect(px, py, pw, ph, 20); ctx.fill(); ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe9a8'; ctx.font = '800 42px Georgia, serif';
+  ctx.fillText(title, W / 2, py + 62);
+  ctx.font = '500 16.5px system-ui'; ctx.fillStyle = 'rgba(255,243,214,0.94)';
+  lines.forEach((ln, i) => ctx.fillText(ln, W / 2, py + 104 + i * 27));
+  ctx.fillStyle = '#ffd97a'; ctx.font = '800 18px system-ui';
+  const blink = 0.65 + 0.35 * Math.sin(G.t * 3.4);
+  ctx.globalAlpha = blink;
+  ctx.fillText(foot, W / 2, py + ph - 28);
+  ctx.globalAlpha = 1;
+}
+function draw(){
+  const gy = groundY();
+  ctx.save();
+  if (G.shake > 0.2) ctx.translate((Math.random() - 0.5) * G.shake, (Math.random() - 0.5) * G.shake);
+  ctx.fillStyle = skyGradient(); ctx.fillRect(-12, -12, W + 24, H + 24);
+  // stars
+  for (const s of G.stars){
+    ctx.globalAlpha = 0.35 + 0.55 * (0.5 + 0.5 * Math.sin(G.t * 1.7 + s.tw));
+    ctx.fillStyle = '#fff6dd';
+    ctx.beginPath(); ctx.arc(s.x * W, s.y * H, s.r, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // moon
+  const mx = W * 0.82 - (G.camX * 0.01) % 60, my = H * 0.15;
+  const mg = ctx.createRadialGradient(mx, my, 8, mx, my, 90);
+  mg.addColorStop(0, 'rgba(255,244,205,0.5)'); mg.addColorStop(1, 'rgba(255,244,205,0)');
+  ctx.fillStyle = mg; ctx.beginPath(); ctx.arc(mx, my, 90, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#fdf3d0'; ctx.beginPath(); ctx.arc(mx, my, 30, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(220,200,160,0.5)';
+  ctx.beginPath(); ctx.arc(mx - 9, my - 5, 6, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(mx + 11, my + 10, 4.4, 0, TAU); ctx.fill();
+  // hills
+  hillLayer(0.18, gy - 60, 86, 'rgba(64,42,96,0.75)', 2.1);
+  hillLayer(0.42, gy - 18, 58, 'rgba(44,30,74,0.9)', 5.7);
+  // ground lane
+  ctx.fillStyle = '#241a40'; ctx.fillRect(-12, gy, W + 24, H - gy + 12);
+  ctx.fillStyle = 'rgba(255,190,120,0.16)'; ctx.fillRect(-12, gy, W + 24, 3);
+  // lamp posts along the lane
+  const lampGap = 190, firstLamp = Math.floor(G.camX / lampGap) * lampGap;
+  for (let lx = firstLamp; lx < G.camX + W + lampGap; lx += lampGap){
+    const x = lx - G.camX;
+    ctx.strokeStyle = '#17102e'; ctx.lineWidth = 3.4;
+    ctx.beginPath(); ctx.moveTo(x, gy); ctx.lineTo(x, gy - 42); ctx.stroke();
+    const lg = ctx.createRadialGradient(x, gy - 47, 2, x, gy - 47, 30);
+    lg.addColorStop(0, 'rgba(255,205,120,0.75)'); lg.addColorStop(1, 'rgba(255,205,120,0)');
+    ctx.fillStyle = lg; ctx.beginPath(); ctx.arc(x, gy - 47, 30, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#ffd98c'; ctx.beginPath(); ctx.arc(x, gy - 47, 4.4, 0, TAU); ctx.fill();
+  }
+  // trees + houses
+  const i0 = Math.floor(G.camX / SEG) - 1, i1 = Math.floor((G.camX + W) / SEG) + 1;
+  for (let i = i0; i <= i1; i++){
+    for (const tr of seg(i).trees){
+      const x = tr.x - G.camX;
+      if (x < -60 || x > W + 60) continue;
+      ctx.fillStyle = '#1a1233';
+      ctx.fillRect(x - 2.4, gy - 26 * tr.s, 4.8, 26 * tr.s);
+      ctx.beginPath(); ctx.arc(x, gy - 40 * tr.s, 19 * tr.s, 0, TAU); ctx.fill();
+      ctx.beginPath(); ctx.arc(x - 13 * tr.s, gy - 30 * tr.s, 13 * tr.s, 0, TAU); ctx.fill();
+      ctx.beginPath(); ctx.arc(x + 13 * tr.s, gy - 30 * tr.s, 13 * tr.s, 0, TAU); ctx.fill();
+    }
+  }
+  for (let i = i0; i <= i1; i++) for (const h of seg(i).houses) drawHouse(h, gy);
+  // entities
+  for (const l of G.lanterns) drawLantern(l);
+  for (const s of G.storms) drawStorm(s);
+  for (const g of G.geese) drawGoose(g);
+  for (const p of G.parcels) drawParcel(p);
+  // particles
+  for (const p of G.particles){
+    ctx.globalAlpha = clamp(1 - p.t / p.life, 0, 1);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x - G.camX, p.y, p.r, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // balloon (menu mode uses screen coords)
+  if (G.mode === 'menu') drawBalloon(balloon.x, balloon.y);
+  else drawBalloon(balloon.x - G.camX, balloon.y);
+  // floaters
+  ctx.textAlign = 'center'; ctx.font = '800 17px system-ui';
+  for (const f of G.floaters){
+    ctx.globalAlpha = clamp(1.5 - f.t, 0, 1);
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, f.x - G.camX, f.y);
+  }
+  ctx.globalAlpha = 1;
+  if (G.flash > 0.02){
+    ctx.fillStyle = `rgba(255,250,220,${G.flash * 0.55})`;
+    ctx.fillRect(-12, -12, W + 24, H + 24);
+  }
+  ctx.restore();
+
+  if (G.mode === 'play' || G.mode === 'pause') drawHUD();
+  if (G.mode === 'menu'){
+    panel('LUMEN DRIFT', [
+      'Sky Lantern Courier — ride the dusk wind over the valley.',
+      'Burner heats the envelope, venting cools it: hover near half heat.',
+      'Drop parcels (SPACE) onto the beacon-lit rooftop for 300–500 pts.',
+      'Gather sky lanterns for fuel. Dodge storm cells and geese.',
+      '',
+      'W / ↑ burner    S / ↓ vent    A D trim    SPACE drop parcel',
+      'Mouse / touch: hold high to burn, low to vent, steer by position.'
+    ], 'Press SPACE or tap to lift off');
+  } else if (G.mode === 'pause'){
+    panel('PAUSED', ['The wind waits for no courier… well, just this once.'],
+      'P or tap to resume');
+  } else if (G.mode === 'over'){
+    panel('NIGHT FALLS', [
+      G.overWhy || '',
+      '',
+      'Score  ' + G.score + '      Best  ' + G.best,
+      'Delivered  ' + G.delivered + '      Lost  ' + G.missed + '      Route reached  ' + G.level
+    ], 'Press SPACE or tap to fly again');
+  }
+}
+
+/* ---------- main loop ---------- */
+let last = performance.now();
+function frame(now){
+  const dt = clamp((now - last) / 1000, 0, 0.05);
+  last = now;
+  if (G.mode !== 'pause') update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+resetWorld();
+G.mode = 'menu';
+
+/* Screenshot / demo states: ?state=menu|play|storm|over renders a real
+   mid-game scene (used for the entry screenshots, harmless in play). */
+(function demoState(){
+  const q = new URLSearchParams(location.search).get('state');
+  if (!q || q === 'menu') return;
+  startGame();
+  // fast-forward the simulation with a simple autopilot so the scene is real
+  const steps = q === 'storm' ? 60 * 26 : 60 * 10;
+  for (let i = 0; i < steps; i++){
+    // proportional autopilot: heat tracks altitude error, like a careful pilot
+    balloon.heat = clamp(0.5 + (balloon.y - H * 0.30) / 260 - balloon.vy / 900, 0.12, 0.9);
+    keys['w'] = balloon.heat > 0.56;
+    if (i === steps - 46) dropParcel();
+    update(1 / 60);
+    if (G.mode !== 'play') break;
+  }
+  keys['w'] = keys['s'] = false;
+  if (q === 'storm'){
+    G.storms.push({ x: balloon.x + W * 0.30, y: H * 0.24, r: 96, vx: -14,
+      zapT: 99, ph: 1.2, bolt: 0.16, boltSeed: 4242 });
+    G.flash = 0.35;
+    for (let i = 0; i < 4; i++)
+      G.geese.push({ x: balloon.x + 190 + i * 46, y: H * 0.30 + Math.abs(i - 1.5) * 18,
+        vx: -70, ph: i, honked: true });
+    say('Storm cell ahead — ride it out!');
+  }
+  if (q === 'over'){
+    G.score = Math.max(G.score, 2840); G.delivered = Math.max(G.delivered, 6);
+    gameOver('Out of fuel, settled in the lane for the night.');
+  }
+})();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
